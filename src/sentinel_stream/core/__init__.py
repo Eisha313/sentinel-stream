@@ -1,15 +1,17 @@
-"""Core components for Sentinel Stream."""
+"""Core stream processing components."""
 
 from sentinel_stream.core.stream_manager import (
     StreamManager,
+    CameraStream,
     StreamState,
     StreamMetrics,
-    CameraStream,
+    ConnectionPool,
 )
 
 __all__ = [
     "StreamManager",
+    "CameraStream",
     "StreamState",
     "StreamMetrics",
-    "CameraStream",
+    "ConnectionPool",
 ]

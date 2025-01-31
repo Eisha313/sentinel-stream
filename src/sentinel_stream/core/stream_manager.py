@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
-import threading
-from collections import defaultdict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
-from datetime import datetime
+from typing import AsyncIterator, Callable, Optional
+from collections import deque
+import time
+import weakref
+
 import cv2
 import numpy as np
 
@@ -17,432 +19,346 @@ logger = logging.getLogger(__name__)
 
 
 class StreamState(Enum):
-    """Enumeration of possible stream states."""
-    INITIALIZING = "initializing"
+    """Stream connection states."""
+    DISCONNECTED = "disconnected"
     CONNECTING = "connecting"
-    ACTIVE = "active"
-    PAUSED = "paused"
+    CONNECTED = "connected"
     RECONNECTING = "reconnecting"
     ERROR = "error"
-    STOPPED = "stopped"
+    PAUSED = "paused"
 
 
 @dataclass
 class StreamMetrics:
-    """Metrics for a single stream."""
+    """Metrics for stream performance monitoring."""
     frames_processed: int = 0
     frames_dropped: int = 0
-    avg_fps: float = 0.0
-    avg_latency_ms: float = 0.0
-    last_frame_time: Optional[datetime] = None
+    total_latency_ms: float = 0.0
+    last_frame_time: float = 0.0
+    fps_history: deque = field(default_factory=lambda: deque(maxlen=30))
     error_count: int = 0
     reconnect_count: int = 0
+    
+    @property
+    def average_fps(self) -> float:
+        """Calculate average FPS from history."""
+        if not self.fps_history:
+            return 0.0
+        return sum(self.fps_history) / len(self.fps_history)
+    
+    @property
+    def average_latency_ms(self) -> float:
+        """Calculate average latency."""
+        if self.frames_processed == 0:
+            return 0.0
+        return self.total_latency_ms / self.frames_processed
+    
+    def record_frame(self, latency_ms: float) -> None:
+        """Record frame processing metrics."""
+        current_time = time.time()
+        if self.last_frame_time > 0:
+            fps = 1.0 / (current_time - self.last_frame_time)
+            self.fps_history.append(fps)
+        self.last_frame_time = current_time
+        self.frames_processed += 1
+        self.total_latency_ms += latency_ms
 
 
 @dataclass
 class CameraStream:
-    """Represents a single camera stream."""
+    """Represents a single camera stream connection."""
     stream_id: str
-    source: str
+    url: str
     name: str = ""
-    state: StreamState = StreamState.INITIALIZING
+    enabled: bool = True
     priority: int = 1
+    target_fps: int = 30
+    resolution: tuple[int, int] = (1920, 1080)
+    state: StreamState = StreamState.DISCONNECTED
     metrics: StreamMetrics = field(default_factory=StreamMetrics)
-    capture: Optional[cv2.VideoCapture] = None
-    detection_zones: List[str] = field(default_factory=list)
-    frame_skip: int = 1
-    last_error: Optional[str] = None
-    _lock: threading.RLock = field(default_factory=threading.RLock)
+    _capture: Optional[cv2.VideoCapture] = field(default=None, repr=False)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    
+    async def connect(self) -> bool:
+        """Establish connection to camera stream."""
+        async with self._lock:
+            if self.state == StreamState.CONNECTED:
+                return True
+            
+            self.state = StreamState.CONNECTING
+            logger.info(f"Connecting to stream {self.stream_id}: {self.url}")
+            
+            try:
+                loop = asyncio.get_event_loop()
+                self._capture = await loop.run_in_executor(
+                    None, self._create_capture
+                )
+                
+                if self._capture and self._capture.isOpened():
+                    self.state = StreamState.CONNECTED
+                    logger.info(f"Stream {self.stream_id} connected successfully")
+                    return True
+                else:
+                    self.state = StreamState.ERROR
+                    self.metrics.error_count += 1
+                    logger.error(f"Failed to open stream {self.stream_id}")
+                    return False
+                    
+            except Exception as e:
+                self.state = StreamState.ERROR
+                self.metrics.error_count += 1
+                logger.exception(f"Error connecting to stream {self.stream_id}: {e}")
+                return False
+    
+    def _create_capture(self) -> cv2.VideoCapture:
+        """Create VideoCapture with optimized settings."""
+        capture = cv2.VideoCapture(self.url)
+        capture.set(cv2.CAP_PROP_BUFFERSIZE, 2)
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution[0])
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution[1])
+        capture.set(cv2.CAP_PROP_FPS, self.target_fps)
+        return capture
+    
+    async def disconnect(self) -> None:
+        """Close stream connection."""
+        async with self._lock:
+            if self._capture:
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(None, self._capture.release)
+                self._capture = None
+            self.state = StreamState.DISCONNECTED
+            logger.info(f"Stream {self.stream_id} disconnected")
+    
+    async def read_frame(self) -> Optional[np.ndarray]:
+        """Read a single frame from the stream."""
+        if self.state != StreamState.CONNECTED or not self._capture:
+            return None
+        
+        start_time = time.time()
+        
+        try:
+            loop = asyncio.get_event_loop()
+            ret, frame = await loop.run_in_executor(
+                None, self._capture.read
+            )
+            
+            if ret and frame is not None:
+                latency_ms = (time.time() - start_time) * 1000
+                self.metrics.record_frame(latency_ms)
+                return frame
+            else:
+                self.metrics.frames_dropped += 1
+                return None
+                
+        except Exception as e:
+            self.metrics.error_count += 1
+            logger.error(f"Error reading frame from {self.stream_id}: {e}")
+            return None
 
-    def __post_init__(self):
-        if not self.name:
-            self.name = f"Camera_{self.stream_id}"
+
+class ConnectionPool:
+    """Manages a pool of camera stream connections."""
+    
+    def __init__(self, max_connections: int = 16):
+        self.max_connections = max_connections
+        self._streams: dict[str, CameraStream] = {}
+        self._active_count = 0
+        self._lock = asyncio.Lock()
+        self._finalizer_refs: list[weakref.ref] = []
+    
+    async def acquire(self, stream: CameraStream) -> bool:
+        """Add stream to pool and connect."""
+        async with self._lock:
+            if self._active_count >= self.max_connections:
+                logger.warning(f"Connection pool full, cannot add stream {stream.stream_id}")
+                return False
+            
+            if stream.stream_id in self._streams:
+                logger.warning(f"Stream {stream.stream_id} already in pool")
+                return True
+            
+            self._streams[stream.stream_id] = stream
+            
+        if await stream.connect():
+            async with self._lock:
+                self._active_count += 1
+            return True
+        else:
+            async with self._lock:
+                del self._streams[stream.stream_id]
+            return False
+    
+    async def release(self, stream_id: str) -> None:
+        """Remove stream from pool and disconnect."""
+        async with self._lock:
+            if stream_id not in self._streams:
+                return
+            
+            stream = self._streams.pop(stream_id)
+            if stream.state == StreamState.CONNECTED:
+                self._active_count -= 1
+        
+        await stream.disconnect()
+    
+    async def release_all(self) -> None:
+        """Release all connections in the pool."""
+        stream_ids = list(self._streams.keys())
+        for stream_id in stream_ids:
+            await self.release(stream_id)
+    
+    def get(self, stream_id: str) -> Optional[CameraStream]:
+        """Get stream by ID."""
+        return self._streams.get(stream_id)
+    
+    @property
+    def active_streams(self) -> list[CameraStream]:
+        """Get all active connected streams."""
+        return [
+            s for s in self._streams.values() 
+            if s.state == StreamState.CONNECTED and s.enabled
+        ]
+    
+    @property
+    def utilization(self) -> float:
+        """Get pool utilization percentage."""
+        return self._active_count / self.max_connections
 
 
 class StreamManager:
-    """Manages multiple camera streams with adaptive processing."""
-
-    MAX_STREAMS = 16
-    DEFAULT_RECONNECT_DELAY = 5.0
-    MAX_RECONNECT_ATTEMPTS = 10
-    HEALTH_CHECK_INTERVAL = 30.0
-
+    """Orchestrates multiple camera streams with adaptive processing."""
+    
     def __init__(self, settings: Optional[Settings] = None):
-        """Initialize the stream manager.
-
-        Args:
-            settings: Configuration settings instance
-        """
         self.settings = settings or Settings()
-        self._streams: Dict[str, CameraStream] = {}
-        self._streams_lock = threading.RLock()
-        self._frame_callbacks: List[Callable] = []
-        self._state_callbacks: List[Callable] = []
+        self.pool = ConnectionPool(max_connections=self.settings.max_streams)
         self._running = False
-        self._event_loop: Optional[asyncio.AbstractEventLoop] = None
-        self._tasks: Dict[str, asyncio.Task] = {}
-        self._system_load = 0.0
-        self._adaptive_processing = True
-        self._shutdown_event = asyncio.Event()
-
-    @property
-    def stream_count(self) -> int:
-        """Return the number of active streams."""
-        with self._streams_lock:
-            return len(self._streams)
-
-    @property
-    def active_streams(self) -> List[str]:
-        """Return list of active stream IDs."""
-        with self._streams_lock:
-            return [
-                sid for sid, stream in self._streams.items()
-                if stream.state == StreamState.ACTIVE
-            ]
-
-    def add_stream(
-        self,
-        stream_id: str,
-        source: str,
-        name: str = "",
-        priority: int = 1,
-        detection_zones: Optional[List[str]] = None
-    ) -> bool:
-        """Add a new camera stream.
-
-        Args:
-            stream_id: Unique identifier for the stream
-            source: RTSP URL, file path, or device index
-            name: Human-readable name for the stream
-            priority: Processing priority (1-10, higher = more important)
-            detection_zones: List of zone IDs to apply to this stream
-
-        Returns:
-            True if stream was added successfully
-        """
-        with self._streams_lock:
-            if stream_id in self._streams:
-                logger.warning(f"Stream {stream_id} already exists")
-                return False
-
-            if len(self._streams) >= self.MAX_STREAMS:
-                logger.error(f"Maximum stream limit ({self.MAX_STREAMS}) reached")
-                return False
-
-            stream = CameraStream(
-                stream_id=stream_id,
-                source=source,
-                name=name,
-                priority=max(1, min(10, priority)),
-                detection_zones=detection_zones or []
-            )
-            self._streams[stream_id] = stream
-            logger.info(f"Added stream: {stream_id} ({source})")
-
-            if self._running:
-                asyncio.run_coroutine_threadsafe(
-                    self._start_stream_task(stream_id),
-                    self._event_loop
-                )
-
-            return True
-
-    def remove_stream(self, stream_id: str) -> bool:
-        """Remove a camera stream.
-
-        Args:
-            stream_id: ID of the stream to remove
-
-        Returns:
-            True if stream was removed successfully
-        """
-        with self._streams_lock:
-            if stream_id not in self._streams:
-                logger.warning(f"Stream {stream_id} not found")
-                return False
-
-            stream = self._streams[stream_id]
-            with stream._lock:
-                stream.state = StreamState.STOPPED
-                if stream.capture is not None:
-                    try:
-                        stream.capture.release()
-                    except Exception as e:
-                        logger.warning(f"Error releasing capture for {stream_id}: {e}")
-                    stream.capture = None
-
-            if stream_id in self._tasks:
-                self._tasks[stream_id].cancel()
-                del self._tasks[stream_id]
-
-            del self._streams[stream_id]
-            logger.info(f"Removed stream: {stream_id}")
-            return True
-
-    def get_stream(self, stream_id: str) -> Optional[CameraStream]:
-        """Get a stream by ID."""
-        with self._streams_lock:
-            return self._streams.get(stream_id)
-
-    def get_all_streams(self) -> Dict[str, CameraStream]:
-        """Get all streams."""
-        with self._streams_lock:
-            return dict(self._streams)
-
-    def register_frame_callback(self, callback: Callable) -> None:
-        """Register a callback for processed frames.
-
-        Args:
-            callback: Function(stream_id, frame, timestamp) to call
-        """
-        if callback not in self._frame_callbacks:
-            self._frame_callbacks.append(callback)
-
-    def register_state_callback(self, callback: Callable) -> None:
-        """Register a callback for stream state changes.
-
-        Args:
-            callback: Function(stream_id, old_state, new_state) to call
-        """
-        if callback not in self._state_callbacks:
-            self._state_callbacks.append(callback)
-
-    def _update_stream_state(self, stream: CameraStream, new_state: StreamState) -> None:
-        """Update stream state and notify callbacks."""
-        with stream._lock:
-            old_state = stream.state
-            if old_state == new_state:
-                return
-            stream.state = new_state
-
-        for callback in self._state_callbacks:
-            try:
-                callback(stream.stream_id, old_state, new_state)
-            except Exception as e:
-                logger.error(f"State callback error: {e}")
-
-    async def _connect_stream(self, stream: CameraStream) -> bool:
-        """Establish connection to a camera stream."""
-        self._update_stream_state(stream, StreamState.CONNECTING)
-
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._frame_callbacks: list[Callable] = []
+        self._load_factor = 1.0
+        self._load_monitor_task: Optional[asyncio.Task] = None
+    
+    @asynccontextmanager
+    async def managed_stream(self, stream: CameraStream) -> AsyncIterator[CameraStream]:
+        """Context manager for automatic stream lifecycle management."""
+        acquired = await self.pool.acquire(stream)
+        if not acquired:
+            raise RuntimeError(f"Failed to acquire stream {stream.stream_id}")
+        
         try:
-            source = stream.source
-            if source.isdigit():
-                source = int(source)
-
-            capture = cv2.VideoCapture(source)
-
-            if not capture.isOpened():
-                raise ConnectionError(f"Failed to open stream: {stream.source}")
-
-            # Configure capture properties
-            capture.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-
-            with stream._lock:
-                stream.capture = capture
-                stream.last_error = None
-
-            self._update_stream_state(stream, StreamState.ACTIVE)
-            logger.info(f"Connected to stream: {stream.stream_id}")
-            return True
-
-        except Exception as e:
-            error_msg = str(e)
-            with stream._lock:
-                stream.last_error = error_msg
-                stream.metrics.error_count += 1
-            self._update_stream_state(stream, StreamState.ERROR)
-            logger.error(f"Failed to connect to {stream.stream_id}: {error_msg}")
-            return False
-
-    async def _process_stream(self, stream_id: str) -> None:
-        """Process frames from a stream continuously."""
-        reconnect_attempts = 0
-
-        while self._running and not self._shutdown_event.is_set():
-            with self._streams_lock:
-                stream = self._streams.get(stream_id)
-                if stream is None:
-                    logger.debug(f"Stream {stream_id} no longer exists, stopping task")
-                    return
-
-            if stream.state == StreamState.STOPPED:
-                return
-
-            # Handle connection/reconnection
-            if stream.state in (StreamState.INITIALIZING, StreamState.ERROR, StreamState.RECONNECTING):
-                if reconnect_attempts >= self.MAX_RECONNECT_ATTEMPTS:
-                    logger.error(f"Max reconnect attempts reached for {stream_id}")
-                    self._update_stream_state(stream, StreamState.ERROR)
-                    await asyncio.sleep(self.DEFAULT_RECONNECT_DELAY * 2)
-                    reconnect_attempts = 0
-                    continue
-
-                if reconnect_attempts > 0:
-                    self._update_stream_state(stream, StreamState.RECONNECTING)
-                    with stream._lock:
-                        stream.metrics.reconnect_count += 1
-                    delay = min(self.DEFAULT_RECONNECT_DELAY * (2 ** reconnect_attempts), 60.0)
-                    await asyncio.sleep(delay)
-
-                connected = await self._connect_stream(stream)
-                if not connected:
-                    reconnect_attempts += 1
-                    continue
-                reconnect_attempts = 0
-
-            # Read and process frame
+            yield stream
+        finally:
+            await self.pool.release(stream.stream_id)
+    
+    async def add_stream(self, stream: CameraStream) -> bool:
+        """Add a new camera stream."""
+        return await self.pool.acquire(stream)
+    
+    async def remove_stream(self, stream_id: str) -> None:
+        """Remove a camera stream."""
+        if stream_id in self._tasks:
+            self._tasks[stream_id].cancel()
             try:
-                with stream._lock:
-                    if stream.capture is None:
-                        continue
-                    ret, frame = stream.capture.read()
-
-                if not ret or frame is None:
-                    logger.warning(f"Failed to read frame from {stream_id}")
-                    with stream._lock:
-                        stream.metrics.frames_dropped += 1
-                    self._update_stream_state(stream, StreamState.ERROR)
-                    reconnect_attempts += 1
-                    continue
-
-                timestamp = datetime.now()
-                with stream._lock:
-                    stream.metrics.frames_processed += 1
-                    stream.metrics.last_frame_time = timestamp
-
-                # Adaptive frame skipping based on system load
-                frame_skip = self._calculate_frame_skip(stream)
-                if stream.metrics.frames_processed % frame_skip != 0:
-                    await asyncio.sleep(0.001)
-                    continue
-
-                # Notify frame callbacks
+                await self._tasks[stream_id]
+            except asyncio.CancelledError:
+                pass
+            del self._tasks[stream_id]
+        
+        await self.pool.release(stream_id)
+    
+    def register_frame_callback(self, callback: Callable) -> None:
+        """Register callback for frame processing."""
+        self._frame_callbacks.append(callback)
+    
+    async def _process_stream(self, stream: CameraStream) -> None:
+        """Process frames from a single stream."""
+        frame_interval = 1.0 / (stream.target_fps * self._load_factor)
+        
+        while self._running and stream.enabled:
+            if stream.state != StreamState.CONNECTED:
+                await asyncio.sleep(1.0)
+                continue
+            
+            frame = await stream.read_frame()
+            
+            if frame is not None:
                 for callback in self._frame_callbacks:
                     try:
-                        callback(stream_id, frame, timestamp)
+                        if asyncio.iscoroutinefunction(callback):
+                            await callback(stream.stream_id, frame)
+                        else:
+                            callback(stream.stream_id, frame)
                     except Exception as e:
-                        logger.error(f"Frame callback error for {stream_id}: {e}")
-
-                # Small delay to prevent CPU spinning
-                await asyncio.sleep(0.001)
-
-            except Exception as e:
-                logger.error(f"Error processing stream {stream_id}: {e}")
-                with stream._lock:
-                    stream.last_error = str(e)
-                    stream.metrics.error_count += 1
-                self._update_stream_state(stream, StreamState.ERROR)
-                reconnect_attempts += 1
-
-    def _calculate_frame_skip(self, stream: CameraStream) -> int:
-        """Calculate frame skip based on priority and system load."""
-        if not self._adaptive_processing:
-            return stream.frame_skip
-
-        base_skip = stream.frame_skip
-        load_factor = 1 + int(self._system_load * 3)
-        priority_factor = max(1, (11 - stream.priority) // 3)
-
-        return base_skip * load_factor * priority_factor
-
-    async def _start_stream_task(self, stream_id: str) -> None:
-        """Start the processing task for a stream."""
-        if stream_id in self._tasks:
-            return
-
-        task = asyncio.create_task(self._process_stream(stream_id))
-        self._tasks[stream_id] = task
-
-    async def _health_check_loop(self) -> None:
-        """Periodic health check for all streams."""
-        while self._running and not self._shutdown_event.is_set():
-            try:
-                await asyncio.sleep(self.HEALTH_CHECK_INTERVAL)
-
-                with self._streams_lock:
-                    streams_snapshot = list(self._streams.values())
-
-                for stream in streams_snapshot:
-                    with stream._lock:
-                        if stream.state == StreamState.ACTIVE:
-                            if stream.metrics.last_frame_time:
-                                elapsed = (datetime.now() - stream.metrics.last_frame_time).total_seconds()
-                                if elapsed > 10.0:
-                                    logger.warning(f"Stream {stream.stream_id} stale, triggering reconnect")
-                                    self._update_stream_state(stream, StreamState.ERROR)
-
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Health check error: {e}")
-
+                        logger.error(f"Frame callback error: {e}")
+            
+            await asyncio.sleep(frame_interval)
+    
+    async def _monitor_system_load(self) -> None:
+        """Monitor system load and adjust processing rate."""
+        while self._running:
+            active_count = len(self.pool.active_streams)
+            
+            if active_count > 12:
+                self._load_factor = 0.6
+            elif active_count > 8:
+                self._load_factor = 0.8
+            elif active_count > 4:
+                self._load_factor = 0.9
+            else:
+                self._load_factor = 1.0
+            
+            await asyncio.sleep(5.0)
+    
     async def start(self) -> None:
-        """Start the stream manager."""
+        """Start processing all streams."""
         if self._running:
-            logger.warning("Stream manager already running")
             return
-
+        
         self._running = True
-        self._shutdown_event.clear()
-        self._event_loop = asyncio.get_running_loop()
-
-        logger.info("Starting stream manager")
-
-        # Start health check task
-        self._tasks["_health_check"] = asyncio.create_task(self._health_check_loop())
-
-        # Start all existing streams
-        with self._streams_lock:
-            stream_ids = list(self._streams.keys())
-
-        for stream_id in stream_ids:
-            await self._start_stream_task(stream_id)
-
+        self._load_monitor_task = asyncio.create_task(self._monitor_system_load())
+        
+        for stream in self.pool.active_streams:
+            task = asyncio.create_task(self._process_stream(stream))
+            self._tasks[stream.stream_id] = task
+        
+        logger.info(f"StreamManager started with {len(self._tasks)} streams")
+    
     async def stop(self) -> None:
-        """Stop the stream manager and all streams."""
-        if not self._running:
-            return
-
-        logger.info("Stopping stream manager")
+        """Stop all stream processing."""
         self._running = False
-        self._shutdown_event.set()
-
-        # Cancel all tasks
-        for task_id, task in list(self._tasks.items()):
-            task.cancel()
+        
+        if self._load_monitor_task:
+            self._load_monitor_task.cancel()
             try:
-                await asyncio.wait_for(task, timeout=2.0)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+                await self._load_monitor_task
+            except asyncio.CancelledError:
                 pass
+        
+        for task in self._tasks.values():
+            task.cancel()
+        
+        if self._tasks:
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        
         self._tasks.clear()
-
-        # Release all captures
-        with self._streams_lock:
-            for stream in self._streams.values():
-                with stream._lock:
-                    stream.state = StreamState.STOPPED
-                    if stream.capture is not None:
-                        try:
-                            stream.capture.release()
-                        except Exception as e:
-                            logger.warning(f"Error releasing capture: {e}")
-                        stream.capture = None
-
-        logger.info("Stream manager stopped")
-
-    def update_system_load(self, load: float) -> None:
-        """Update the system load metric for adaptive processing.
-
-        Args:
-            load: System load factor between 0.0 and 1.0
-        """
-        self._system_load = max(0.0, min(1.0, load))
-
-    def get_metrics(self) -> Dict[str, StreamMetrics]:
-        """Get metrics for all streams."""
-        with self._streams_lock:
-            return {
-                sid: stream.metrics
-                for sid, stream in self._streams.items()
+        await self.pool.release_all()
+        
+        logger.info("StreamManager stopped")
+    
+    def get_metrics(self) -> dict:
+        """Get aggregated metrics for all streams."""
+        metrics = {
+            "active_streams": len(self.pool.active_streams),
+            "pool_utilization": self.pool.utilization,
+            "load_factor": self._load_factor,
+            "streams": {}
+        }
+        
+        for stream in self.pool.active_streams:
+            metrics["streams"][stream.stream_id] = {
+                "fps": stream.metrics.average_fps,
+                "latency_ms": stream.metrics.average_latency_ms,
+                "frames_processed": stream.metrics.frames_processed,
+                "frames_dropped": stream.metrics.frames_dropped,
+                "error_count": stream.metrics.error_count
             }
+        
+        return metrics
