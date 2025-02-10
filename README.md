@@ -4,4 +4,4 @@ A distributed real-time object detection framework for multi-camera surveillance
 
 ## Updates
 
-Commit 13
+Commit 14
