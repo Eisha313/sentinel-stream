@@ -5,6 +5,8 @@ A comprehensive surveillance solution supporting multi-camera feeds with
 intelligent threat assessment and anomaly tracking capabilities.
 """
 
+import utils.transport
+import utils.session
 from sentinel_stream.core.stream_manager import SentinelStream
 from sentinel_stream.core.camera import CameraConfig, Camera
 from sentinel_stream.detection.detector import ObjectDetector
